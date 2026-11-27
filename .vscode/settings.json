@@ -1,0 +1,3 @@
+{
+  "python.defaultInterpreterPath": "${workspaceFolder}/dashboard_gesundheit/.venv/bin/python"
+}

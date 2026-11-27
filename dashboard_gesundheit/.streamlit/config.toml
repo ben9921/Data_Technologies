@@ -1,0 +1,9 @@
+[server]
+runOnSave = true
+
+[theme]
+base = "light"
+primaryColor = "#1F4E79"              # dark blue accent: widgets, highlights
+backgroundColor = "#FFFFFF"
+secondaryBackgroundColor = "#EEF2F7"  # sidebar, KPI boxes
+textColor = "#1A2433"
