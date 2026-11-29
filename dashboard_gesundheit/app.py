@@ -1,9 +1,12 @@
 """Dashboard: Entwicklung der Feinstaubbelastung (PM2.5) in Peking 2010–2014.
 
-Start (im Ordner dashboard_gesundheit): uv run streamlit run app.py   (beenden mit Strg+C)
+Start (im Ordner von app.py): uv run streamlit run app.py   (beenden mit Strg+C)
+Daten: gruppe3_beijing_pm25.csv neben app.py oder im Ordner darüber.
 Zielgruppe: Gesundheitsbehörde · Typ: strategisch · Leitfrage: Wird die Luft über die Jahre besser?
 Layout (DataCamp F1, F2, F4): KPIs oben, wichtigstes Diagramm oben links, Filter in der Seitenleiste.
-Regeln: .claude/skills/dataviz_rules.md
+Gestaltung nach Wilke (Fundamentals of Data Visualization) und dem DataCamp-Dashboard-Tutorial.
+In den Kommentaren verweist „Folie …“ auf die Vorlesungsfolien, Kürzel wie C6 oder F4 auf die Gestaltungsregeln
+der verwendeten Dashboard-Skill.
 """
 
 from pathlib import Path
@@ -15,7 +18,13 @@ import plotly.graph_objects as go
 import streamlit as st
 
 # --- Config ------------------------------------------------------------------------
-DATA_PATH = Path(__file__).resolve().parent.parent / "gruppe3_beijing_pm25.csv"  # shared with dashboard 1
+# The CSV may lie next to app.py or one folder above it (e.g. shared with the EDA notebook)
+DATA_FILE = "gruppe3_beijing_pm25.csv"
+_HERE = Path(__file__).resolve().parent
+DATA_PATH = next((p for p in (_HERE / DATA_FILE, _HERE.parent / DATA_FILE) if p.exists()), _HERE / DATA_FILE)
+if not DATA_PATH.exists():
+    st.error(f"Datendatei „{DATA_FILE}“ nicht gefunden. Bitte neben app.py oder in den Ordner darüber legen.")
+    st.stop()
 PM = "pm25_ugm3"
 PM_LABEL = "PM2.5 (µg/m³)"
 
@@ -31,19 +40,6 @@ DAILY_LIMITS = {
 }
 CHINA_ANNUAL, WHO_ANNUAL = 35, 5  # annual mean limits (µg/m³), same sources
 SMOG_LEVEL = 150  # from here on China's AQI calls the air "heavily polluted"
-
-# Chinese air quality levels for PM2.5 daily means (HJ 633-2012).
-# Diverging scale around the China limit (C1): colors get stronger away from 75 µg/m³ in both directions
-LEVELS = [
-    (0, 35, "gut (≤ 35)", "#2C6FAF"),
-    (35, 75, "mäßig (35–75)", "#A6C8E4"),
-    (75, 115, "leicht verschmutzt (75–115)", "#FDD49E"),
-    (115, 150, "mäßig verschmutzt (115–150)", "#FC8D59"),
-    (150, 250, "stark verschmutzt (150–250)", "#D7301F"),
-    (250, float("inf"), "sehr stark verschmutzt (> 250)", "#7F0000"),
-]
-LEVEL_NAMES = [name for *_, name, _ in LEVELS]
-LEVEL_COLORS = {name: color for *_, name, color in LEVELS}
 
 # Meteorological seasons; December belongs to the winter of the following year
 SEASONS = {12: "Winter", 1: "Winter", 2: "Winter", 3: "Frühling", 4: "Frühling", 5: "Frühling",
@@ -87,6 +83,8 @@ def load_data(path: Path) -> tuple[pd.DataFrame, pd.DataFrame, dict]:
         "hours": len(hourly), "missing": int(missing.sum()), "missing_pct": missing.mean() * 100,
         "around": around_gaps.median(), "overall": s.median(), "gaps": len(runs),
         "missing_by_year": missing_by_year.to_dict(),
+        "hours_by_year": hourly.groupby(hourly["datetime"].dt.year).size().to_dict(),
+        "days_short_valid": int(((hours_per_day >= MIN_HOURS) & (hours_per_day < 24)).sum()),
         "gap_hours": int(longest["size"]), "gap_start": longest["first"],
         "days": len(hours_per_day), "days_none": int((hours_per_day == 0).sum()),
         "days_partial": int(((hours_per_day > 0) & (hours_per_day < MIN_HOURS)).sum()),
@@ -100,8 +98,6 @@ def load_data(path: Path) -> tuple[pd.DataFrame, pd.DataFrame, dict]:
     daily["Jahreszeit"] = daily["Monat"].map(SEASONS)
     daily["Saisonjahr"] = np.where(daily["Monat"] == 12, daily["Jahr"] + 1, daily["Jahr"])
     daily["gültig"] = daily["Messstunden"] >= MIN_HOURS
-    bins = [lo for lo, *_ in LEVELS] + [LEVELS[-1][1]]
-    daily["Stufe"] = pd.cut(daily[PM], bins=bins, labels=LEVEL_NAMES, include_lowest=True)
 
     # One row per calendar month: enough valid days according to the standard?
     months = daily.groupby(["Jahr", "Monat"]).agg(
@@ -115,7 +111,7 @@ def load_data(path: Path) -> tuple[pd.DataFrame, pd.DataFrame, dict]:
 def trend(df: pd.DataFrame, x: str, y: str, t_crit: dict = T_CRIT_95) -> dict | None:
     """Linear trend with 95 % interval; significant if the interval excludes 0.
 
-    Uses only complete years if the sidebar option ONLY_COMPLETE is set.
+    Uses only complete years if the check ONLY_COMPLETE (in the info box) is set.
     """
     if ONLY_COMPLETE:
         df = df[df["Datenlage"] == "vollständig"]
@@ -175,13 +171,18 @@ def style(fig: go.Figure, height: int = 400, subtitle: str | None = None) -> go.
 
 daily, months, quality = load_data(DATA_PATH)
 
-# --- Sidebar: three precise filters, bundled in one place (F4, H5) ---------------------
+# --- Sidebar: two precise filters, bundled in one place (F4, H5) -------------------------
+# Deliberately few filters: a strategic dashboard answers one question. Single choice for the season, because
+# combinations such as "winter + summer" have no meaningful mean. No time-range slider: with only five years it
+# invited cherry-picked trends (e.g. 2010–2012). The completeness check lives in the info box (it is a check,
+# not a filter); its value is read here because the trends below need it.
+WHOLE_YEAR = "Ganzes Jahr"
+ONLY_COMPLETE = st.session_state.get("only_complete", False)
 with st.sidebar:
     st.header("Filter")
-    sel_seasons = st.multiselect("Jahreszeit", list(SEASON_COLORS), default=list(SEASON_COLORS))
-    if not sel_seasons:
-        st.warning("Bitte mindestens eine Jahreszeit auswählen.")
-        st.stop()
+    season_choice = st.radio("Zeitraum im Jahr", [WHOLE_YEAR, *SEASON_COLORS],
+                             help="Winter = Dezember des Vorjahres bis Februar.")
+    sel_seasons = list(SEASON_COLORS) if season_choice == WHOLE_YEAR else [season_choice]
     all_seasons = len(sel_seasons) == 4
     # Whole year -> calendar year (as in the standard); single seasons -> season year (winter = Dec–Feb)
     YEAR = "Jahr" if all_seasons else "Saisonjahr"
@@ -195,14 +196,12 @@ with st.sidebar:
     cov["Datenlage"] = np.where(complete, "vollständig", "unvollständig")
 
     years_all = cov.index.tolist()
-    y_from, y_to = st.select_slider("Zeitraum (Jahre)", options=years_all, value=(years_all[0], years_all[-1]))
+    complete_years = cov.index[cov["Datenlage"] == "vollständig"].tolist()
+    y_from, y_to = years_all[0], years_all[-1]  # always the whole data period
     limit_name = st.radio("Grenzwert für Tagesmittel", list(DAILY_LIMITS),
                           help="China: gesetzlicher Grenzwert (GB 3095-2012). "
                                "WHO: Empfehlung zum Schutz der Gesundheit (2021).")
     LIMIT = DAILY_LIMITS[limit_name]
-    ONLY_COMPLETE = st.checkbox("Trends nur aus vollständigen Jahren",
-                                help="Jahre mit zu wenigen gültigen Messtagen (leere Symbole) gehen dann "
-                                     "nicht in die Trendberechnung ein. Mindestens 3 Jahre nötig.")
 
 in_range = daily[YEAR].between(y_from, y_to) & daily[YEAR].isin(years_all)
 sel = daily[in_range & daily["Jahreszeit"].isin(sel_seasons)]
@@ -240,6 +239,17 @@ by_season = by_season[by_season["Saisonjahr"].between(y_from, y_to)]
 season_trends = {s: trend(g, "Saisonjahr", "Mittel", T_CRIT_BONF4) for s, g in by_season.groupby("Jahreszeit")}
 winter = by_season[by_season["Jahreszeit"] == "Winter"]
 
+# Which years carry the trends? Stated in KPI tooltips, chart captions and the info box (transparency)
+incomplete_in_range = yearly.loc[yearly["Datenlage"] == "unvollständig", "Jahr"].tolist()
+if ONLY_COMPLETE:
+    TREND_BASIS = "Trends nur aus vollständigen Jahren."
+elif incomplete_in_range:
+    TREND_BASIS = (f"Trends enthalten auch unvollständige Jahre ({', '.join(map(str, incomplete_in_range))}); "
+                   "sonst wären zu wenige Jahre für einen Trend übrig.")
+else:
+    TREND_BASIS = "Alle Jahre im Zeitraum sind vollständig."
+INCOMPLETE_NOTE = " * Unvollständiges Jahr: zu wenige gültige Messtage, Wert nur eingeschränkt aussagekräftig."
+
 # --- Header with time range, data basis and limits of interpretation (H4) ---------------
 st.title("Feinstaub in Peking: Wird die Luft über die Jahre besser?")
 season_txt = "ganzes Jahr" if all_seasons else ", ".join(sel_seasons)
@@ -251,30 +261,39 @@ st.caption(
 # --- KPI row (H3): benchmark = limit or trend; colors only for significant changes -------
 # Short labels and deltas so nothing is cut off in the cards; details in the (?) tooltip
 k1, k2, k3, k4 = st.columns(4, border=True)
+last_incomplete = last["Datenlage"] == "unvollständig"
+star = " *" if last_incomplete else ""
 if all_seasons:
-    k1.metric(f"Jahresmittel {y_last}", f"{last['Mittel']:.0f} µg/m³",
+    # Formally the annual limit applies only to complete years -> no red/green for incomplete ones
+    k1.metric(f"Jahresmittel {y_last}{star}", f"{last['Mittel']:.0f} µg/m³",
               delta=f"{last['Mittel'] - CHINA_ANNUAL:+.0f} ggü. Grenzwert {CHINA_ANNUAL}",
-              delta_color="inverse",
-              help=f"Abstand zum China-Jahresgrenzwert ({CHINA_ANNUAL} µg/m³). "
-                   f"WHO-Richtwert: {WHO_ANNUAL} µg/m³.")
+              delta_color="off" if last_incomplete else "inverse",
+              help=f"Abstand zum China-Jahresgrenzwert ({CHINA_ANNUAL} µg/m³), berechnet aus "
+                   f"{int(last['Tage'])} gültigen Tagen. WHO-Richtwert: {WHO_ANNUAL} µg/m³."
+                   + (INCOMPLETE_NOTE if last_incomplete else ""))
 else:
-    k1.metric(f"{MEAN_LABEL} {y_last}", f"{last['Mittel']:.0f} µg/m³",
+    k1.metric(f"{MEAN_LABEL} {y_last}{star}", f"{last['Mittel']:.0f} µg/m³",
               delta=f"{last['Mittel'] - yearly['Mittel'].mean():+.0f} ggü. Ø {y_first}–{y_last}",
               delta_color="off", help="Mittel nur der gewählten Jahreszeiten – kein Jahresmittel, daher "
-                                      "kein Vergleich mit dem Jahresgrenzwert.")
+                                      "kein Vergleich mit dem Jahresgrenzwert."
+                                      + (INCOMPLETE_NOTE if last_incomplete else ""))
 trend_metric(k2, "Trend pro Jahr", f"{tr_mean['slope']:+.1f} µg/m³" if tr_mean else "–",
-             tr_mean, "µg/m³", "Lineare Regression über die Jahre.", slope_in_delta=False)
+             tr_mean, "µg/m³", f"Lineare Regression über die Jahre. {TREND_BASIS}", slope_in_delta=False)
 trend_metric(k3, f"Tage > {LIMIT} µg/m³ (Ø)", f"{yearly['über_Grenzwert'].mean():.0f} %",
-             tr_share, "PP", f"Durchschnittlicher Anteil der Tage mit Tagesmittel über {LIMIT} µg/m³, "
-                             f"{y_first}–{y_last}. PP = Prozentpunkte.")
+             tr_share, "PP", f"Durchschnittlicher Anteil der gültigen Tage mit Tagesmittel über {LIMIT} µg/m³, "
+                             f"{y_first}–{y_last}. PP = Prozentpunkte. {TREND_BASIS}")
 if winter.empty:
-    k4.metric("Smogtage im Winter", "–", help="Kein vollständiger Winter im Zeitraum.")
+    k4.metric("Smogtage im Winter", "–", help="Kein Winter mit allen drei Monaten im Zeitraum.")
 else:
     w_last = winter.iloc[-1]
-    trend_metric(k4, f"Smogtage Winter {int(w_last['Saisonjahr'])}",
+    w_star = " *" if w_last["Datenlage"] == "unvollständig" else ""
+    trend_metric(k4, f"Smogtage Winter {int(w_last['Saisonjahr'])}{w_star}",
                  f"{w_last['Smog']:.0f} %", trend(winter, "Saisonjahr", "Smog"),
-                 "PP", f"Anteil der Wintertage über {SMOG_LEVEL} µg/m³ („stark verschmutzt“). "
-                       "Winter = Dezember bis Februar (unabhängig vom Jahreszeit-Filter). PP = Prozentpunkte.")
+                 "PP", f"Anteil der gültigen Wintertage über {SMOG_LEVEL} µg/m³ („stark verschmutzt“). "
+                       "Winter = Dezember bis Februar (unabhängig vom Jahreszeit-Filter). PP = Prozentpunkte. "
+                       f"{TREND_BASIS}"
+                       + (" * Unvollständiger Winter: zu wenige gültige Messtage, Wert nur eingeschränkt "
+                          "aussagekräftig." if w_star else ""))
 
 # Both charts in row 1 share the same y range so they can be compared directly (Folie 11)
 row1_max = max(by_season.loc[by_season["Jahreszeit"].isin(sel_seasons), "Mittel"].max(),
@@ -318,8 +337,9 @@ with left:
     fig.update_xaxes(dtick=1)
     fig.update_yaxes(range=ROW1_RANGE)
     st.plotly_chart(fig, width="stretch")
-    st.caption("Leere Symbole: zu wenige Messtage. „sign.“: signifikant nach Bonferroni-Korrektur. "
-               "Nur 4–5 Jahre, Trends daher unsicher; der Winteranstieg stammt v. a. aus dem Smog-Winter 2013.")
+    st.caption("Leere Symbole: unvollständige Jahreszeit (zu wenige gültige Messtage). „sign.“: signifikant nach "
+               f"Bonferroni-Korrektur. {TREND_BASIS} Nur 4–5 Jahre, Trends daher unsicher; der Winteranstieg "
+               "stammt v. a. aus dem Smog-Winter 2013.")
 
 with right:
     # Annual mean over time with linear trend (A: Zeitverlauf -> Linie)
@@ -352,7 +372,8 @@ with right:
     fig.update_xaxes(dtick=1)
     fig.update_yaxes(range=ROW1_RANGE)  # 0 included so the distance to the limits is honest
     st.plotly_chart(fig, width="stretch")
-    st.caption("Gepunktet: Trend, Band: 95 %-Konfidenzband des Trends. Leere Kreise: unvollständige Jahre.")
+    st.caption("Gepunktet: Trend, Band: 95 %-Konfidenzband des Trends. Leere Kreise: unvollständige Jahre. "
+               + TREND_BASIS)
 
 # --- Row 2: when to act? month x year heatmap (sequential scale for values, C1) ---------
 # Rows follow the same year type as the filter, so no stray December row from the previous year appears
@@ -376,10 +397,10 @@ fig.update_layout(coloraxis_colorbar_title_text=PM_LABEL)
 fig.update_xaxes(showgrid=False)
 fig.update_yaxes(showgrid=False)
 st.plotly_chart(fig, width="stretch")
-st.caption("Monatsmittel. *: zu wenige gültige Messtage."
+st.caption("Monatsmittel aus gültigen Tagen. *: unvollständiger Monat (zu wenige gültige Messtage)."
            + ("" if YEAR == "Jahr" else " „Dez“ = Dezember des Vorjahres."))
 
-# --- Info box: excluded data and problems in the dataset (transparency, H4) ---------------
+# --- Info box: valid and invalid measurements, made fully transparent (H4) -------------------
 bad = months[~months["ok"]]
 bad_years = ", ".join(str(y) for y in sorted(bad["Jahr"].unique()))
 Q = quality
@@ -390,32 +411,147 @@ def de(n: int) -> str:
     return f"{n:,}".replace(",", ".")
 
 
+def join_years(years: list) -> str:
+    return ", ".join(map(str, years)) or "keine"
+
+
 gap_diff = Q["around"] - Q["overall"]
 # rough threshold: below ~10 µg/m³ no meaningful difference at these levels
 gap_txt = ("kein Hinweis auf systematische Lücken" if abs(gap_diff) < 10
            else "Lücken möglicherweise nicht zufällig")
-missing_years_txt = ", ".join(f"{y}: {de(n)}" for y, n in Q["missing_by_year"].items())
+
+# Completeness of calendar years and seasons in the whole data period (independent of the filters)
+year_cov = months.groupby("Jahr").agg(ok=("ok", "sum"), Tage=("gültige_Tage", "sum"))
+year_complete = (year_cov["ok"] == 12) & (year_cov["Tage"] >= MIN_DAYS_YEAR)
+complete_cal = year_complete[year_complete].index.tolist()
+incomplete_cal = year_complete[~year_complete].index.tolist()
+season_cov = months.groupby(["Saisonjahr", "Jahreszeit"]).agg(Monate=("Monat", "size"), ok=("ok", "sum"))
+season_cov = season_cov[season_cov["Monate"] == 3].reset_index()
+season_cov["vollständig"] = season_cov["ok"] == 3
+season_order = {s: i for i, s in enumerate(SEASON_COLORS)}
+season_bad = season_cov[~season_cov["vollständig"]].sort_values(
+    ["Saisonjahr", "Jahreszeit"], key=lambda c: c.map(season_order) if c.name == "Jahreszeit" else c)
+season_bad_txt = ", ".join(
+    f"Winter {r['Saisonjahr']} (Dez {r['Saisonjahr'] - 1}–Feb {r['Saisonjahr']})" if r["Jahreszeit"] == "Winter"
+    else f"{r['Jahreszeit']} {r['Saisonjahr']}" for _, r in season_bad.iterrows())
+season_complete_n = season_cov.groupby("Jahreszeit")["vollständig"].sum()
+season_complete_txt = ", ".join(f"{s} {int(season_complete_n.get(s, 0))}" for s in SEASON_COLORS)
+bad_months_txt = ", ".join(f"{MONTHS[m - 1]} {y}" for y, m in zip(bad["Jahr"], bad["Monat"]))
+n_valid, n_invalid = int(daily["gültig"].sum()), int((~daily["gültig"]).sum())
+missing_pct_de = f"{Q['missing_pct']:.1f}".replace(".", ",")  # German decimal comma
+
+# Per calendar year: hours -> days -> months, plus a bias check of the annual mean
+valid_days = daily[daily["gültig"]]
+hours_y = pd.Series(Q["hours_by_year"])
+missing_y = pd.Series(Q["missing_by_year"]).reindex(hours_y.index, fill_value=0)
+mean_days = valid_days.groupby("Jahr")[PM].mean()
+mean_months = valid_days.groupby(["Jahr", "Monat"])[PM].mean().groupby("Jahr").mean()
+year_table = pd.DataFrame({
+    "Messstunden": hours_y - missing_y,
+    "fehlende Stunden": missing_y,
+    "gültige Tage": daily.groupby("Jahr")["gültig"].sum(),
+    "ungültige Tage": daily.groupby("Jahr")["gültig"].apply(lambda v: int((~v).sum())),
+    "unvollständige Monate": bad.groupby("Jahr")["Monat"]
+                                .apply(lambda m: ", ".join(MONTHS[i - 1] for i in m))
+                                .reindex(hours_y.index, fill_value="–"),
+    "Datenlage": np.where(year_complete.reindex(hours_y.index), "vollständig", "unvollständig"),
+    "Jahresmittel (µg/m³)": mean_days,
+    "Mittel der Monatsmittel (µg/m³)": mean_months,
+})
+year_table["Differenz (µg/m³)"] = year_table.iloc[:, 6] - year_table.iloc[:, 7]
+if all_seasons:  # with a season filter the trends run over season years, not calendar years
+    year_table["im Trend"] = [
+        "ja" if (y_from <= y <= y_to and (not ONLY_COMPLETE or y in complete_cal)) else "nein"
+        for y in year_table.index]
+year_table = year_table.rename_axis("Jahr").reset_index()
+max_bias = year_table["Differenz (µg/m³)"].abs().max()
+max_bias_de = f"{max_bias:.1f}".replace(".", ",")
+
+rules = pd.DataFrame([
+    ("Stunde", "Fehlender Messwert wird nicht ersetzt oder geschätzt.",
+     f"{de(Q['missing'])} von {de(Q['hours'])} Stunden fehlen ({missing_pct_de} %)."),
+    ("Tag", f"Gültig ab {MIN_HOURS} von 24 Messstunden; das Tagesmittel wird aus den vorhandenen Stunden "
+            "berechnet.",
+     f"{de(n_valid)} gültig, {n_invalid} ungültig ({Q['days_none']} ohne jede Messung, "
+     f"{Q['days_partial']} mit 1–{MIN_HOURS - 1} Stunden). {Q['days_short_valid']} gültige Tage beruhen "
+     f"auf {MIN_HOURS}–23 Stunden."),
+    ("Monat", f"Vollständig ab {MIN_DAYS_MONTH} gültigen Tagen (Februar {MIN_DAYS_FEB}).",
+     f"{len(bad)} von {len(months)} Monaten unvollständig: {bad_months_txt}."),
+    ("Jahreszeit", "Vollständig, wenn alle drei Monate vollständig sind (eigene Regel, analog zur Norm).",
+     f"Unvollständig: {season_bad_txt}. Winter 2010 und 2015 liegen nur teilweise im Messzeitraum "
+     "und fehlen daher ganz."),
+    ("Jahr", f"Vollständig, wenn alle 12 Monate vollständig sind und mindestens {MIN_DAYS_YEAR} gültige "
+             "Tage vorliegen.",
+     f"Vollständig: {join_years(complete_cal)}. Unvollständig: {join_years(incomplete_cal)}."),
+], columns=["Ebene", "Regel", "Ergebnis in diesem Datensatz"])
 
 # Data basis in a collapsed box: always available, but does not push the charts down (F5)
 with st.expander("Datengrundlage und Einschränkungen"):
     st.markdown(f"""
-- **Fehlende Messwerte:** {de(Q['missing'])} von {de(Q['hours'])} Stunden ({Q['missing_pct']:.1f} %), nicht ersetzt.
-  Je Jahr: {missing_years_txt}.
-- **Ausgelassene Tage:** {Q['days_none'] + Q['days_partial']} von {de(Q['days'])} (unter {MIN_HOURS} Messstunden),
-  in der Auswahl {int((~sel['gültig']).sum())}.
-- **Unvollständige Jahre:** {len(bad)} Monate in {bad_years} unter der Mindestzahl gültiger Tage (GB 3095-2012).
-  Winter 2010 und 2015 liegen nur teilweise im Messzeitraum.
-- **Lücken:** {gap_txt} (Median daneben {Q['around']:.0f}, insgesamt {Q['overall']:.0f} µg/m³);
-  längste Lücke {Q['gap_hours']} Stunden ab {Q['gap_start']:%d.%m.%Y}.
+**So berücksichtigen die Darstellungen ungültige Messwerte**
+- **Nur gültige Tage:** Alle Kennzahlen, Diagramme, Anteile und Tabellen beruhen ausschließlich auf gültigen
+  Tagen. Ungültige Tage werden weggelassen, nicht ersetzt oder geschätzt. In der aktuellen Auswahl:
+  {de(len(days))} Tage ausgewertet, {int((~sel['gültig']).sum())} ausgelassen.
+- **Unvollständige Monate, Jahreszeiten und Jahre bleiben sichtbar, sind aber markiert:** leere Symbole in den
+  Trenddiagrammen, schraffierte Balken im Tab „Tage über Grenzwert“, Spalte „Datenlage“ im Tab „Details“,
+  \\* in der Monats-Heatmap und bei den Kennzahlen.
+- **Trends:** {TREND_BASIS} Im ganzen Zeitraum sind nur {join_years(complete_cal)} vollständige Jahre;
+  vollständige Jahreszeiten je Jahreszeit: {season_complete_txt}. Mit der Prüfung „Trends nur aus vollständigen
+  Jahren“ (direkt unter dieser Liste) bleibt daher für das ganze Jahr und den Sommer kein Trend übrig
+  (mindestens 3 Jahre nötig). Alle Trendaussagen stehen unter diesem Vorbehalt.
+- **Verzerrung geprüft:** Fehlen Tage ungleichmäßig, etwa vor allem im Winter, könnte ein Jahresmittel verzerrt
+  sein. Das Jahresmittel aus gültigen Tagen weicht vom Mittel der Monatsmittel (jeder Monat gleich gewichtet)
+  höchstens um {max_bias_de} µg/m³ ab. Die Lücken verzerren die Jahresmittel also kaum (Tabelle unten).
+- **Grenzwerte:** Der Jahresgrenzwert gilt formal nur für vollständige Jahre. Bei unvollständigen Jahren ist die
+  Kennzahl mit \\* markiert und nicht farbig.
+""")
+    # A check, not a filter: shows what is left of the trends without incomplete years.
+    # Its value is read at the top of the script via session_state (key "only_complete").
+    st.checkbox("Prüfung: Trends nur aus vollständigen Jahren", key="only_complete",
+                help="Jahre und Jahreszeiten mit zu wenigen gültigen Messtagen (leere Symbole) gehen dann nicht "
+                     "in die Trendberechnung ein. Für einen Trend sind mindestens 3 Jahre nötig. Vollständig sind "
+                     f"in der aktuellen Auswahl: {join_years(complete_years)}.")
+
+    st.markdown("**Regeln für gültige Werte** (chinesische Norm GB 3095-2012, Tabelle 4)")
+    st.table(rules.set_index("Ebene"))  # static table: long texts wrap instead of being cut off
+
+    st.markdown("**Datenlage je Kalenderjahr** (ganzer Messzeitraum, unabhängig von den Filtern)")
+    st.dataframe(year_table, hide_index=True, width="stretch",
+                 column_config={"Jahr": st.column_config.NumberColumn(format="%d")}
+                 | {c: st.column_config.NumberColumn(format="%.1f") for c in year_table.columns if "µg" in c})
+    st.caption("Jahresmittel: Mittel aller gültigen Tage. Mittel der Monatsmittel: jeder Monat zählt gleich viel. "
+               "Eine kleine Differenz heißt: Die fehlenden Tage verzerren das Jahresmittel kaum. "
+               "„im Trend“: ob das Jahr mit den aktuellen Einstellungen in die Trendberechnung eingeht.")
+
+    # Valid days per month: supports the open symbols in the trend charts.
+    # Sequential scale, months below the minimum marked (C6: symbol + color)
+    q = months.pivot_table(index="Jahr", columns="Monat", values="gültige_Tage")
+    q_ok = months.pivot_table(index="Jahr", columns="Monat", values="ok")
+    q_text = q.astype(int).astype(str) + np.where(q_ok == 0, "*", "")
+    fig = px.imshow(q, x=MONTHS, y=q.index.astype(str), color_continuous_scale="Blues", zmin=0, zmax=31,
+                    aspect="auto", labels={"x": "Monat", "y": "Jahr", "color": "gültige Tage"},
+                    title=f"{len(bad)} Monate unter der Mindestzahl gültiger Messtage (in {bad_years})")
+    fig.update_traces(text=q_text.to_numpy(), texttemplate="%{text}")
+    style(fig, height=340, subtitle="Gültige Messtage je Monat")
+    fig.update_xaxes(showgrid=False)
+    fig.update_yaxes(showgrid=False)
+    st.plotly_chart(fig, width="stretch")
+    st.caption(f"*: unter {MIN_DAYS_MONTH} (Februar {MIN_DAYS_FEB}) gültigen Tagen.")
+
+    st.markdown(f"""
+**Weitere Hinweise**
+- **Lücken:** {gap_txt} (Median neben den Lücken {Q['around']:.0f}, insgesamt {Q['overall']:.0f} µg/m³);
+  {Q['gaps']} Lücken, die längste {Q['gap_hours']} Stunden ab {Q['gap_start']:%d.%m.%Y}.
 - **Auffällige Werte:** {Q['zeros']} Stunden mit 0 µg/m³, Höchstwert {Q['max']:.0f} µg/m³
   am {Q['max_time']:%d.%m.%Y} – beibehalten.
-- **Nicht ausgewertet:** Tagesverlauf und Wetterspalten (Thema des ersten Dashboards).
+- **Nicht ausgewertet:** Tagesverlauf und Wetterspalten.
 - **Quelle:** UCI „Beijing PM2.5“ (Liang et al. 2015), Messstation US-Botschaft. Die CSV wurde nicht verändert.
 """)
 
-# --- Row 3: tabs with background analyses and details (F5) ------------------------------
-tab_limit, tab_levels, tab_dist, tab_quality, tab_data = st.tabs(
-    ["Tage über Grenzwert", "Luftqualitätsstufen", "Verteilung", "Datenqualität", "Details"])
+# --- Row 3: tabs with the limit question in detail and the numbers (F5) --------------------
+# Removed on purpose: stacked air-quality levels (repeated the limit tab, middle segments hard to compare)
+# and the distribution per year (answers none of the three questions; distributions are covered in the EDA).
+tab_limit, tab_data = st.tabs(["Tage über Grenzwert", "Details"])
 
 with tab_limit:
     # Share of days above the limit: bars from 0, natural year order (B1, B5); incomplete years hatched (C6)
@@ -441,87 +577,11 @@ with tab_limit:
                + "Anteile, da Jahre unterschiedlich viele gültige Tage haben. Beschreibend, keine formale "
                  "Grenzwertprüfung (China: 95., WHO: 99. Perzentil).")
 
-with tab_levels:
-    # Shares over time -> stacked bars (A, W 10); ordinal levels keep their natural order (B5)
-    shares = (days.groupby([YEAR, "Stufe"], observed=False).size()
-              .groupby(level=0).transform(lambda s: s / s.sum() * 100).rename("Anteil").reset_index())
-    good = shares[shares["Stufe"].isin(LEVEL_NAMES[:2])].groupby(YEAR)["Anteil"].sum()
-    fig = px.bar(shares, x=YEAR, y="Anteil", color="Stufe", color_discrete_map=LEVEL_COLORS,
-                 category_orders={"Stufe": LEVEL_NAMES},
-                 labels={"Anteil": "Anteil der Tage (%)", YEAR: YEAR_LABEL, "Stufe": "Luftqualität (µg/m³)"},
-                 title=f"Nur an {good.min():.0f}–{good.max():.0f} % der Tage ist die Luft gut oder mäßig")
-    style(fig, height=420, subtitle="Anteil der Tage je Luftqualitätsstufe")
-    fig.update_xaxes(dtick=1)
-    fig.update_yaxes(range=[0, 100])
-    fig.update_layout(legend={"traceorder": "reversed"})  # legend order = stacking order (D2)
-    st.plotly_chart(fig, width="stretch")
-    st.caption("Stufen nach HJ 633-2012. Blau: unter, Orange/Rot: über dem China-Grenzwert.")
-
-with tab_dist:
-    # Many distributions side by side -> boxplot per year (Folie 20), optionally violin with box (Folie 21).
-    # Log scale: daily means span about two orders of magnitude (Folie 5, B4).
-    # TEST: violin variant can be switched on to compare both forms; remove the switch after deciding.
-    dist_form = st.radio("Darstellung", ["Boxplot", "Violine mit Box (Test)"], horizontal=True,
-                         label_visibility="collapsed")
-    # Everything is drawn on log10 values with a linear axis whose ticks are labelled in µg/m³.
-    # This way Plotly computes quartiles, whiskers and the density on the log scale, matching the axis.
-    # (On a real log axis, Plotly would compute whisker fences and violin density on the linear scale:
-    # the lower fence would be negative and a single clean day, e.g. 3 µg/m³ in 2012, would stretch the
-    # whisker far down; violins would look distorted.)
-    TICKS = [2, 5, 10, 20, 50, 100, 200, 500]
-    fig = go.Figure()
-    for yr, g in days.groupby(YEAR):
-        logv = np.log10(g[PM].to_numpy())
-        common = {"x": [yr] * len(logv), "y": logv, "name": str(yr), "line": {"color": ACCENT, "width": 2},
-                  "fillcolor": "rgba(31,78,121,0.12)", "customdata": g[PM].to_numpy(),
-                  "hovertemplate": f"{yr}: %{{customdata:.0f}} µg/m³<extra></extra>"}
-        if dist_form == "Boxplot":
-            fig.add_trace(go.Box(**common, width=0.6, boxpoints="outliers",
-                                 marker={"color": ACCENT, "size": 7, "symbol": "circle-open",
-                                         "line": {"width": 1.5}}))
-        else:
-            # Density only within the observed range (spanmode "hard"), so no impossible values appear (D7)
-            fig.add_trace(go.Violin(**common, width=0.8, spanmode="hard", points="outliers",
-                                    box={"visible": True, "width": 0.25, "fillcolor": "white",
-                                         "line": {"color": ACCENT, "width": 1.5}},
-                                    meanline={"visible": False},
-                                    marker={"color": ACCENT, "size": 7, "symbol": "circle-open",
-                                            "line": {"width": 1.5}}))
-    fig.update_xaxes(dtick=1, showgrid=False)
-    lo_v, hi_v = days[PM].min(), days[PM].max()
-    fig.update_yaxes(range=[np.log10(max(lo_v, 1) * 0.8), np.log10(hi_v * 1.25)],
-                     tickvals=np.log10(TICKS), ticktext=[str(t) for t in TICKS])
-    for value, label in [(LIMIT, limit_name.split(" (")[0]), (SMOG_LEVEL, "stark verschmutzt")]:
-        fig.add_hline(y=np.log10(value), line={"color": LIMIT_COLOR, "dash": "dash", "width": 1.5},
-                      annotation_text=f"{label} {value} µg/m³", annotation_position="top right",
-                      annotation_font={"color": LIMIT_COLOR, "size": 12},
-                      annotation_bgcolor="rgba(255,255,255,0.85)")
-    fig.update_layout(title="Die Spannweite bleibt groß: saubere und extreme Tage in jedem Jahr",
-                      showlegend=False, xaxis_title=YEAR_LABEL, yaxis_title=f"Tagesmittel {PM_LABEL}")
-    style(fig, height=480, subtitle="Verteilung der Tagesmittel je Jahr (logarithmische Achse)")
-    st.plotly_chart(fig, width="stretch")
-    st.caption("Box: mittlere 50 % der Tage, Strich: Median, Antennen: 1,5 × Quartilsabstand (auf der "
-               "Log-Skala), Kreise: Ausreißer."
-               + (" Breite der Violine: wie viele Tage auf diesem Niveau liegen." if dist_form != "Boxplot" else ""))
-
-with tab_quality:
-    # Valid days per month: sequential scale, months below the minimum marked (C6: symbol + color)
-    q = months.pivot_table(index="Jahr", columns="Monat", values="gültige_Tage")
-    q_ok = months.pivot_table(index="Jahr", columns="Monat", values="ok")
-    q_text = q.astype(int).astype(str) + np.where(q_ok == 0, "*", "")
-    fig = px.imshow(q, x=MONTHS, y=q.index.astype(str), color_continuous_scale="Blues", zmin=0, zmax=31,
-                    aspect="auto", labels={"x": "Monat", "y": "Jahr", "color": "gültige Tage"},
-                    title=f"{len(bad)} Monate unter der Mindestzahl gültiger Messtage (in {bad_years})")
-    fig.update_traces(text=q_text.to_numpy(), texttemplate="%{text}")
-    style(fig, height=340, subtitle="Gültige Messtage je Monat")
-    fig.update_xaxes(showgrid=False)
-    fig.update_yaxes(showgrid=False)
-    st.plotly_chart(fig, width="stretch")
-    st.caption(f"Nach GB 3095-2012: gültiger Tag ab {MIN_HOURS} Messstunden; *: unter {MIN_DAYS_MONTH} "
-               f"(Februar {MIN_DAYS_FEB}) gültigen Tagen; ein Jahr braucht {MIN_DAYS_YEAR} gültige Tage.")
-
 with tab_data:
-    table = yearly.rename(columns={"Jahr": YEAR_LABEL, "Tage": "gültige Tage",
+    skipped = sel.groupby(YEAR)["gültig"].apply(lambda v: int((~v).sum()))
+    table = yearly.copy()
+    table.insert(2, "ausgelassene Tage", table["Jahr"].map(skipped).fillna(0).astype(int))
+    table = table.rename(columns={"Jahr": YEAR_LABEL, "Tage": "gültige Tage",
                                    "Mittel": f"{MEAN_LABEL} (µg/m³)", "Median": "Median (µg/m³)",
                                    "über_Grenzwert": f"Tage über {LIMIT} µg/m³ (%)",
                                    "Smogtage": f"Tage über {SMOG_LEVEL} µg/m³ (%)"})
@@ -530,4 +590,6 @@ with tab_data:
     st.dataframe(table, hide_index=True, width="stretch",
                  column_config={YEAR_LABEL: st.column_config.NumberColumn(format="%d")}
                  | {c: st.column_config.NumberColumn(format="%.1f") for c in num_cols})
-    st.caption("„unvollständig“: mindestens ein Monat oder das Jahr unter der Mindestzahl gültiger Tage.")
+    st.caption(f"Alle Werte nur aus gültigen Tagen (ab {MIN_HOURS} Messstunden); „ausgelassene Tage“ sind "
+               "die ungültigen Tage der Auswahl. „unvollständig“: mindestens ein Monat oder das Jahr unter der "
+               "Mindestzahl gültiger Tage – Details im Kasten „Datengrundlage und Einschränkungen“.")

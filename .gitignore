@@ -13,6 +13,13 @@ __pycache__/
 *.key
 credentials*.json
 
+# --- Streamlit-Agent-Skills (Symlinks in die lokale .venv) ---
+.agents/skills/developing-with-streamlit
+.claude/skills/developing-with-streamlit
+
 # --- Persönliche Einstellungen ---
 .claude/settings.local.json
 .DS_Store
+
+# --- Vorlesungsmaterial (nicht öffentlich weitergeben) ---
+*.pdf
